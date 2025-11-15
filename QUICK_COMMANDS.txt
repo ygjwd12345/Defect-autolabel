@@ -1,0 +1,208 @@
+=============================================================================
+PCB 缺陷检测系统 - 快速命令参考卡
+=============================================================================
+
+📍 进入项目目录
+---------------
+cd /Users/yangguanglei/Desktop/project/Defect-autolabel
+
+📦 安装依赖（首次运行）
+---------------
+pip install -r requirements.txt
+
+=============================================================================
+🔧 逐步调试命令（推荐新手）
+=============================================================================
+
+步骤 1️⃣: 图像对齐调试
+---------------------
+python scripts/debug_alignment.py --batch_id 1
+
+# 查看结果
+open debug_outputs/alignment/1/
+
+步骤 2️⃣: 黄金模板调试
+---------------------
+python scripts/debug_template.py --batch_id 1
+
+# 查看结果
+open debug_outputs/template/1/
+
+步骤 3️⃣: 缺陷检测调试
+---------------------
+python scripts/debug_detection.py --batch_id 1
+
+# 查看结果
+open debug_outputs/detection/1/
+
+步骤 4️⃣: 完整流程测试
+---------------------
+python scripts/run_single.py --batch_id 1
+
+# 查看结果
+open outputs/1/visualizations/
+cat outputs/1/pseudo_labels.json | head -50
+
+=============================================================================
+⚡ 快速运行命令
+=============================================================================
+
+# 直接处理批次 1（使用默认配置）
+python scripts/run_single.py --batch_id 1
+
+# 直接处理批次 2
+python scripts/run_single.py --batch_id 2
+
+# 处理所有批次
+python scripts/run_batch.py
+
+# 查看结果
+open outputs/1/visualizations/
+
+=============================================================================
+📊 查看结果命令
+=============================================================================
+
+# 打开可视化目录
+open outputs/1/visualizations/
+
+# 查看伪标签
+cat outputs/1/pseudo_labels.json | python -m json.tool | head -50
+
+# 查看统计
+cat outputs/summary.json
+
+# 查看日志
+tail -50 outputs/defect_mining.log
+
+# 查看黄金模板
+open outputs/1/golden_template.png
+
+=============================================================================
+⚙️ 配置修改
+=============================================================================
+
+# 编辑配置文件
+vim configs/default_config.yaml
+
+# 或用其他编辑器
+nano configs/default_config.yaml
+open -a TextEdit configs/default_config.yaml
+
+# 主要配置项：
+# - alignment.method: "orb"           # 对齐方法 (orb/sift/ecc/none)
+# - aggregation: "median"             # 聚合方法 (mean/median)
+# - difference_metric: "mse"          # 差异度量 (mse/mae)
+# - thresholding.percentile: 95       # 阈值百分位
+# - morphology.opening_kernel: 3      # 开运算核大小
+# - morphology.closing_kernel: 5      # 闭运算核大小
+# - connected_components.min_area: 50 # 最小缺陷面积
+
+=============================================================================
+🔄 常见工作流
+=============================================================================
+
+工作流 A: 完整调试流程
+----------------------
+python scripts/debug_alignment.py --batch_id 1
+open debug_outputs/alignment/1/
+python scripts/debug_template.py --batch_id 1
+open debug_outputs/template/1/
+python scripts/debug_detection.py --batch_id 1
+open debug_outputs/detection/1/
+vim configs/default_config.yaml
+python scripts/run_single.py --batch_id 1
+open outputs/1/visualizations/
+
+工作流 B: 快速验证
+------------------
+python scripts/run_single.py --batch_id 1
+open outputs/1/visualizations/
+
+工作流 C: 批量处理
+------------------
+python scripts/run_batch.py
+open outputs/1/visualizations/
+open outputs/2/visualizations/
+cat outputs/summary.json
+
+=============================================================================
+🛠️ 快速调优命令
+=============================================================================
+
+问题：太多噪点
+-------------
+vim configs/default_config.yaml
+# 修改：opening_kernel: 5, min_area: 100
+python scripts/run_single.py --batch_id 1
+
+问题：缺陷分割
+-------------
+vim configs/default_config.yaml
+# 修改：closing_kernel: 7, dilation_iterations: 2
+python scripts/run_single.py --batch_id 1
+
+问题：检测不到
+-------------
+vim configs/default_config.yaml
+# 修改：percentile: 90, min_area: 30
+python scripts/run_single.py --batch_id 1
+
+问题：对齐失败
+-------------
+python scripts/debug_alignment.py --batch_id 1 --methods orb sift ecc
+open debug_outputs/alignment/1/
+vim configs/default_config.yaml
+# 修改：alignment.method 为最佳方法
+python scripts/run_single.py --batch_id 1
+
+=============================================================================
+🧹 清理命令
+=============================================================================
+
+# 清理所有输出
+rm -rf outputs/* debug_outputs/*
+
+# 只清理调试输出
+rm -rf debug_outputs/*
+
+# 清理特定批次
+rm -rf outputs/1/ debug_outputs/*/1/
+
+=============================================================================
+📝 一行命令速查
+=============================================================================
+
+# 完整流程（一行）
+python scripts/run_single.py --batch_id 1 && open outputs/1/visualizations/
+
+# 快速测试（只处理5张图）
+python scripts/debug_alignment.py --batch_id 1 --max_images 5
+
+# 测试特定图像
+python scripts/debug_detection.py --batch_id 1 --test_image_idx 5
+
+# 实时查看日志
+tail -f outputs/defect_mining.log
+
+# 统计缺陷数量
+grep -o "defect_id" outputs/1/pseudo_labels.json | wc -l
+
+=============================================================================
+📚 完整文档
+=============================================================================
+
+COMMANDS.md          - 所有命令的详细说明（推荐！）
+START_HERE.md        - 快速入门指南
+DEBUG_GUIDE.md       - 完整调试教程
+README.md            - 完整使用手册
+
+=============================================================================
+
+💡 提示：
+- 所有命令都可以直接复制粘贴到终端执行
+- 查看详细说明请打开 COMMANDS.md
+- 需要帮助？运行：cat COMMANDS.md | less
+
+=============================================================================
+

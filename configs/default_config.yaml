@@ -1,0 +1,193 @@
+# PCB 缺陷自动标注系统 - 默认配置文件
+
+# 数据路径配置
+data:
+  # 输入数据根目录（包含多个批次子目录）
+  root_dir: "data"
+  # 输出结果根目录
+  output_dir: "outputs"
+  # 支持的图像格式
+  image_extensions: [".png", ".jpg", ".jpeg", ".bmp"]
+  # 是否创建可视化结果
+  save_visualizations: true
+
+# 图像预处理配置
+preprocessing:
+  # 目标图像尺寸 (null 表示保持原尺寸)
+  target_size: null  # [height, width] or null
+  # 是否进行灰度转换
+  convert_to_gray: true
+  # 归一化方法: "minmax" 或 "zscore"
+  normalization: "minmax"
+  # 是否应用 CLAHE 增强
+  apply_clahe: true
+  clahe_clip_limit: 2.0
+  clahe_tile_size: 8
+
+# 图像对齐配置
+alignment:
+  # 对齐方法: "orb", "sift", "ecc", "template" 或 "none"
+  method: "sift"  # ✅ 根据测试结果，SIFT 效果最好
+  # ORB/SIFT 参数
+  feature_detector:
+    max_features: 500
+    match_threshold: 0.7
+    ransac_threshold: 5.0
+  # ECC 参数
+  ecc:
+    iterations: 100
+    eps: 1e-6
+    motion_type: "euclidean"  # euclidean, affine, homography
+  # 是否使用第一张图像作为参考
+  use_first_as_reference: true   # ✅ 根据测试结果，使用第一张图像效果最好
+  # 或者使用中值图像作为参考
+  use_median_as_reference: false
+
+# 正常模式估计配置
+normal_model:
+  # 方法: "spatial_patchcore_v2", "spatial_patchcore", "vit_patchcore", "golden_template"
+  method: "spatial_patchcore_v2"  # ✅✅✅ 最新推荐：双层检测（位置级 + 图像级）
+  
+  # 空间 PatchCore V2 参数（位置对齐的 Memory Bank）
+  patchcore:
+    # ViT 骨干网络: "dino_vits16", "dino_vits8", "dino_vitb16"
+    backbone: "dino_vits16"  # DINO ViT-Small 效果最好
+    # Patch 大小（ViT 的 patch size）
+    patch_size: 16
+    
+    # === PatchCore 参数 ===
+    # KNN 的 k 值：取最近的 k 个邻居计算异常分数
+    n_neighbors: 3                    # 推荐 3-9
+    # 最少需要多少张图像才进行检测
+    min_samples: 5
+    
+    # === 特征缓存（加速调试）===
+    # 特征缓存目录（相对于输出目录，None 表示不缓存）
+    cache_dir: "features_cache"      # 会在 outputs/batch_id/features_cache/ 下缓存
+    # 是否使用特征缓存
+    use_cache: true                   # 首次运行慢，后续快速加载
+    
+    # === 内存优化 ===
+    # 最大图像尺寸（避免 GPU OOM）
+    max_image_size: 448              # 限制为 448×448（224 的倍数）
+    
+    # （以下参数已废弃，保留用于兼容）
+    position_variance_threshold: 0.1
+    image_outlier_threshold: 2.0
+    
+    # （以下参数仅用于旧版本，V2 不使用）
+    outlier_threshold: 2.0
+    stride: 8
+    feature_layers: [8, 9, 10, 11]
+    n_neighbors: 9
+    subsampling_ratio: 0.1
+  
+  # Golden Template 参数（备选）
+  golden_template:
+    # 聚合方法: "mean", "median"
+    aggregation: "median"
+    # 是否使用高斯滤波平滑模板
+    smooth_template: true
+    gaussian_kernel: 5
+    gaussian_sigma: 1.0
+  
+  # 基于特征的方法参数（备选）
+  feature_based:
+    # 特征提取器: "resnet50", "efficientnet", "vit" 或 "custom"
+    backbone: "resnet50"
+    # 是否使用预训练权重
+    pretrained: true
+    # Patch 大小
+    patch_size: 64
+    # Patch 步长
+    patch_stride: 32
+    # 特征维度
+    feature_dim: 2048
+    # 正常样本比例（用于构建正常特征库）
+    normal_ratio: 0.9
+
+# 缺陷挖掘配置
+defect_mining:
+  # 差异度量方法: "mse", "ssim", "mae", "feature_distance"
+  difference_metric: "mse"
+  
+  # 热图生成参数
+  heatmap:
+    # 平滑核大小
+    gaussian_kernel: 15
+    gaussian_sigma: 3.0
+    # 是否归一化到 [0, 1]
+    # ⚠️ 关键修复：关闭归一化以保留原始异常分数语义
+    normalize: false  # ✅ 改为 false
+  
+  # 阈值化参数
+  thresholding:
+    # 阈值方法: "otsu", "adaptive", "percentile", "fixed"
+    # ⚠️ 推荐使用 "percentile"：自适应检测，避免归一化问题
+    method: "percentile"  # ✅ 改为百分位数
+    # 固定阈值（仅当 method="fixed" 时使用）
+    fixed_threshold: 0.4
+    # 百分位数阈值（仅当 method="percentile" 时使用）
+    # 推荐值：99-99.9（前 0.1%-1% 高分作为异常）
+    percentile: 99.5  # ✅ 前 0.5% 高分
+  
+  # 形态学操作
+  morphology:
+    # 是否应用形态学操作
+    apply: true
+    # 开运算核大小（减小以避免删除小缺陷）
+    opening_kernel: 2  # ✅ 从 3 改为 2
+    # 闭运算核大小
+    closing_kernel: 3  # ✅ 从 5 改为 3
+    # 膨胀迭代次数
+    dilation_iterations: 1
+  
+  # 连通域分析
+  connected_components:
+    # 最小区域面积（像素）- 降低以检测小缺陷
+    min_area: 20  # ✅ 从 50 改为 20
+    # 最大区域面积（像素）
+    max_area: 100000
+    # 最小缺陷置信度（降低以减少过滤）
+    min_confidence: 0.1  # ✅ 从 0.3 改为 0.1
+
+# 伪标签输出配置
+pseudo_labels:
+  # 输出格式: "json", "coco", "yolo" 或 "all"
+  format: "json"
+  # 是否保存 mask 图像
+  save_masks: true
+  # 是否保存 heatmap 图像
+  save_heatmaps: true
+  # Mask 保存格式
+  mask_format: "png"
+
+# 可视化配置
+visualization:
+  # 是否生成可视化结果
+  enabled: true
+  # 在原图上绘制 bbox
+  draw_bbox: true
+  # Bbox 颜色 (B, G, R)
+  bbox_color: [0, 0, 255]
+  # Bbox 线宽
+  bbox_thickness: 2
+  # 是否显示置信度分数
+  show_confidence: true
+  # 是否叠加 heatmap
+  overlay_heatmap: true
+  heatmap_alpha: 0.5
+  # colormap: "jet", "hot", "viridis" 等
+  colormap: "jet"
+
+# 系统配置
+system:
+  # 随机种子
+  random_seed: 42
+  # 是否使用 GPU（如果可用）
+  use_gpu: true
+  # 日志级别: "DEBUG", "INFO", "WARNING", "ERROR"
+  log_level: "INFO"
+  # 日志文件路径
+  log_file: "outputs/defect_mining.log"
+
