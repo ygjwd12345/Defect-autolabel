@@ -67,9 +67,17 @@ normal_model:
     # 是否使用特征缓存
     use_cache: true                   # 首次运行慢，后续快速加载
     
-    # === 内存优化 ===
+    # === 分块处理（保持高分辨率，推荐！）===
+    # 是否使用分块处理
+    use_tiling: true                  # ✅ 启用分块处理（保持原始分辨率）
+    # 块大小（适配 GPU 内存）
+    tile_size: 448                    # 448×448 适合大多数 GPU
+    # 块重叠大小（避免边界问题，必须是 patch_size 的倍数）
+    tile_overlap: 64                  # 64 = 4×16（4 个 patch 重叠）
+    
+    # === 内存优化（仅在不使用分块时生效）===
     # 最大图像尺寸（避免 GPU OOM）
-    max_image_size: 448              # 限制为 448×448（224 的倍数）
+    max_image_size: 448              # 限制为 448×448（仅在 use_tiling=false 时使用）
     
     # （以下参数已废弃，保留用于兼容）
     position_variance_threshold: 0.1
@@ -123,13 +131,12 @@ defect_mining:
   # 阈值化参数
   thresholding:
     # 阈值方法: "otsu", "adaptive", "percentile", "fixed"
-    # ⚠️ 推荐使用 "percentile"：自适应检测，避免归一化问题
-    method: "percentile"  # ✅ 改为百分位数
-    # 固定阈值（仅当 method="fixed" 时使用）
-    fixed_threshold: 0.4
+    # ⚠️ 特征已 L2 归一化，分数范围约 [0, 0.5]
+    method: "percentile"  # ✅ 推荐使用百分位数
+    # 固定阈值（归一化后，推荐 0.10-0.20）
+    fixed_threshold: 0.2  # 归一化后的推荐值
     # 百分位数阈值（仅当 method="percentile" 时使用）
-    # 推荐值：99-99.9（前 0.1%-1% 高分作为异常）
-    percentile: 99.5  # ✅ 前 0.5% 高分
+    percentile: 99.9  # ✅ 前 0.1% 高分
   
   # 形态学操作
   morphology:

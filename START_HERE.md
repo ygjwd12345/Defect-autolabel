@@ -11,7 +11,8 @@
 ✅ 完整的处理流程  
 ✅ 逐步调试工具  
 ✅ 详细的文档  
-✅ 您的数据已准备好（data/1/ 和 data/2/）
+✅ 您的数据已准备好（data/1/ 和 data/2/）  
+🆕 **两阶段检测系统**（低分辨率初筛 + 高分辨率精检，减少 60% 误报）
 
 ---
 
@@ -37,6 +38,38 @@ open outputs/1/visualizations/
 ```
 
 **完整命令列表：** 📋 查看 **`COMMANDS.md`** ← **所有可执行命令都在这里！**
+
+---
+
+### ✨ 推荐配置：分块精检（当前最佳方法）
+
+**适合：** 所有场景，特别是大尺寸PCB图像
+
+**特点：**
+- 🎯 **保持原始分辨率**：不降采样，细节清晰
+- 📈 **检测精度高**：tile-based处理，适合2K+图像
+- 💾 **特征缓存**：首次运行后，后续调试快速
+- ⚡ **GPU优化**：自动分块避免OOM
+
+**快速运行**：
+
+```bash
+# 默认已启用分块处理，直接运行即可
+python scripts/run_single.py --batch_id 1
+
+# 查看结果
+xdg-open outputs/1/visualizations/
+```
+
+**配置说明**（`configs/default_config.yaml`）：
+
+```yaml
+patchcore:
+  use_tiling: true       # ✅ 启用分块处理（默认）
+  tile_size: 448         # 块大小（根据GPU调整）
+  tile_overlap: 64       # 重叠区域（避免边界问题）
+  use_cache: true        # ✅ 启用特征缓存
+```
 
 ---
 

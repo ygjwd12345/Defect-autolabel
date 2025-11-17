@@ -34,6 +34,12 @@ class NormalModel:
         
         self.method = normal_config.get("method", "vit_patchcore")  # 默认使用 ViT PatchCore
         
+        # 两阶段检测参数
+        patchcore_config = normal_config.get("patchcore", {})
+        self.use_two_stage = patchcore_config.get("use_two_stage", False)
+        self.coarse_threshold = patchcore_config.get("coarse_threshold", 0.3)
+        self.dilation_kernel = patchcore_config.get("dilation_kernel", 50)
+        
         # 初始化空间 PatchCore V2 模型（双层检测 - 最优推荐）
         if self.method in ["spatial_patchcore_v2", "spatial_patchcore", "patchcore"]:
             patchcore_config = normal_config.get("patchcore", {})
@@ -49,6 +55,10 @@ class NormalModel:
                     use_cache=patchcore_config.get("use_cache", True),
                     # 内存优化
                     max_image_size=patchcore_config.get("max_image_size", 448),
+                    # 分块处理（保持高分辨率）
+                    use_tiling=patchcore_config.get("use_tiling", False),
+                    tile_size=patchcore_config.get("tile_size", 448),
+                    tile_overlap=patchcore_config.get("tile_overlap", 64),
                     # 兼容旧配置
                     position_variance_threshold=patchcore_config.get("position_variance_threshold", 0.1),
                     image_outlier_threshold=patchcore_config.get("image_outlier_threshold", 2.0)
@@ -195,13 +205,15 @@ class NormalModel:
     def predict(
         self,
         image: np.ndarray,
-        return_heatmap: bool = True
+        return_heatmap: bool = True,
+        image_index: int = 0
     ) -> Tuple[np.ndarray, Dict]:
         """预测图像的异常热图
         
         Args:
             image: 输入图像
             return_heatmap: 是否返回热图
+            image_index: 图像索引（用于排除自己）
             
         Returns:
             (异常热图, 附加信息字典)
@@ -211,7 +223,19 @@ class NormalModel:
         
         # ViT PatchCore 方法（优先使用）
         if self.patchcore is not None:
-            pc_heatmap, pc_info = self.patchcore.predict(image)
+            # 判断是否使用两阶段检测
+            if self.use_two_stage and hasattr(self.patchcore, 'predict_two_stage'):
+                pc_heatmap, pc_info = self.patchcore.predict_two_stage(
+                    image, 
+                    image_index=image_index,
+                    coarse_threshold=self.coarse_threshold,
+                    dilation_kernel=self.dilation_kernel
+                )
+                info["detection_mode"] = "two_stage"
+            else:
+                pc_heatmap, pc_info = self.patchcore.predict(image, image_index=image_index)
+                info["detection_mode"] = "single_stage"
+            
             heatmaps.append(pc_heatmap)
             info["patchcore_used"] = True
             info["patchcore_info"] = pc_info
@@ -293,12 +317,26 @@ class NormalModel:
         # 如果使用空间 PatchCore，需要传递图像索引
         if self.patchcore is not None and hasattr(self.patchcore, 'spatial_features'):
             # 空间 PatchCore 可以批量预测训练集
-            return self.patchcore.predict_batch(images)
+            # 检查是否支持两阶段检测
+            if self.use_two_stage and hasattr(self.patchcore, 'predict_two_stage'):
+                logger.info("✅ 使用两阶段检测模式（低分辨率初筛 + 高分辨率精检）")
+                results = []
+                for i, img in enumerate(images):
+                    heatmap, info = self.patchcore.predict_two_stage(
+                        img, 
+                        image_index=i,
+                        coarse_threshold=self.coarse_threshold,
+                        dilation_kernel=self.dilation_kernel
+                    )
+                    results.append((heatmap, info))
+                return results
+            else:
+                return self.patchcore.predict_batch(images, use_two_stage=False)
         else:
             # 其他方法逐个预测
             results = []
             for i, img in enumerate(images):
-                heatmap, info = self.predict(img)
+                heatmap, info = self.predict(img, image_index=i)
                 results.append((heatmap, info))
                 
                 if (i + 1) % 10 == 0:

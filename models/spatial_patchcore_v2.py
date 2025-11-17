@@ -46,6 +46,10 @@ class SpatialPatchCoreV2:
         use_cache: bool = True,           # 是否使用缓存
         # 内存优化
         max_image_size: int = 448,      # 最大图像尺寸（避免 OOM）
+        # 分块处理（保持高分辨率）
+        use_tiling: bool = False,       # 是否使用分块处理
+        tile_size: int = 448,            # 块大小
+        tile_overlap: int = 64,          # 块重叠大小
         # 保留这些参数是为了兼容配置文件
         position_variance_threshold: float = 0.1,
         image_outlier_threshold: float = 2.0
@@ -60,7 +64,10 @@ class SpatialPatchCoreV2:
             use_gpu: 是否使用 GPU
             cache_dir: 特征缓存目录（None 则不缓存）
             use_cache: 是否使用缓存
-            max_image_size: 最大图像尺寸（避免 GPU OOM）
+            max_image_size: 最大图像尺寸（仅在不使用分块时生效）
+            use_tiling: 是否使用分块处理（保持高分辨率）
+            tile_size: 块大小
+            tile_overlap: 块重叠大小
         """
         self.backbone = backbone
         self.patch_size = patch_size
@@ -70,6 +77,9 @@ class SpatialPatchCoreV2:
         self.cache_dir = cache_dir
         self.use_cache = use_cache
         self.max_image_size = max_image_size
+        self.use_tiling = use_tiling
+        self.tile_size = tile_size
+        self.tile_overlap = tile_overlap
         
         self.model = None
         self.feature_dim = None
@@ -80,6 +90,9 @@ class SpatialPatchCoreV2:
             import os
             os.makedirs(self.cache_dir, exist_ok=True)
             logger.info(f"特征缓存目录: {self.cache_dir}")
+        
+        if self.use_tiling:
+            logger.info(f"✅ 启用分块处理: tile_size={tile_size}, overlap={tile_overlap}")
         
         self._initialize_model()
     
@@ -124,7 +137,10 @@ class SpatialPatchCoreV2:
     def extract_features(self, image: np.ndarray) -> Tuple[np.ndarray, List[Tuple[int, int]]]:
         """提取图像的 patch 级特征"""
         if self.model is not None:
-            return self._extract_with_vit(image)
+            if self.use_tiling:
+                return self._extract_with_vit_tiled(image)
+            else:
+                return self._extract_with_vit(image)
         else:
             return self._extract_with_traditional(image)
     
@@ -188,7 +204,157 @@ class SpatialPatchCoreV2:
                 x = int(j * self.patch_size * orig_w / new_w)
                 positions.append((y, x))
         
+        # ✅ L2 归一化特征（保持尺度一致）
+        features = self._normalize_features(features)
+        
         return features, positions
+    
+    def _extract_with_vit_tiled(self, image: np.ndarray) -> Tuple[np.ndarray, List[Tuple[int, int]]]:
+        """使用分块策略提取 ViT 特征（保持高分辨率，避免 GPU OOM）"""
+        import torch
+        
+        orig_h, orig_w = image.shape[:2]
+        
+        # 预处理图像
+        if len(image.shape) == 2:
+            image = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
+        
+        if image.dtype != np.uint8:
+            image = (image * 255).astype(np.uint8)
+        
+        # 计算分块参数
+        tile_size = self.tile_size
+        overlap = self.tile_overlap
+        stride = tile_size - overlap
+        
+        # 计算需要多少块
+        n_tiles_h = (orig_h + stride - 1) // stride
+        n_tiles_w = (orig_w + stride - 1) // stride
+        
+        logger.info(f"🔲 分块处理 {orig_h}×{orig_w} 图像: {n_tiles_h}×{n_tiles_w} = {n_tiles_h*n_tiles_w} 个块")
+        
+        # 存储所有 patch 的特征和位置（用于重叠区域平均）
+        feature_map = {}  # {(y, x): [feat1, feat2, ...]}
+        
+        # 逐块处理
+        tile_count = 0
+        for i in range(n_tiles_h):
+            for j in range(n_tiles_w):
+                tile_count += 1
+                
+                # 计算块的坐标
+                y_start = i * stride
+                y_end = min(y_start + tile_size, orig_h)
+                x_start = j * stride
+                x_end = min(x_start + tile_size, orig_w)
+                
+                # 提取块
+                tile = image[y_start:y_end, x_start:x_end]
+                
+                # 如果块不够大（边界块），填充到 tile_size
+                tile_h, tile_w = tile.shape[:2]
+                if tile_h < tile_size or tile_w < tile_size:
+                    tile_padded = np.zeros((tile_size, tile_size, 3), dtype=tile.dtype)
+                    tile_padded[:tile_h, :tile_w] = tile
+                    tile = tile_padded
+                
+                # 调整到 patch_size 的倍数
+                h_padded = ((tile_size - 1) // self.patch_size + 1) * self.patch_size
+                w_padded = ((tile_size - 1) // self.patch_size + 1) * self.patch_size
+                
+                if h_padded != tile_size or w_padded != tile_size:
+                    tile_resized = cv2.resize(tile, (w_padded, h_padded))
+                else:
+                    tile_resized = tile
+                
+                # 提取特征
+                img_tensor = self.transform(tile_resized).unsqueeze(0).to(self.device)
+                
+                with torch.no_grad():
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    
+                    output = self.model.get_intermediate_layers(img_tensor, n=1)
+                    tile_features = output[0][:, 1:, :]
+                    
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                
+                tile_features = tile_features.cpu().numpy().squeeze()
+                
+                # 计算 patch 位置（在块内）
+                n_patches_h = h_padded // self.patch_size
+                n_patches_w = w_padded // self.patch_size
+                
+                # 将特征映射回原始图像坐标
+                patch_idx = 0
+                for pi in range(n_patches_h):
+                    for pj in range(n_patches_w):
+                        # 块内坐标
+                        tile_y = pi * self.patch_size
+                        tile_x = pj * self.patch_size
+                        
+                        # 映射到原始图像坐标
+                        global_y = y_start + int(tile_y * (y_end - y_start) / h_padded)
+                        global_x = x_start + int(tile_x * (x_end - x_start) / w_padded)
+                        
+                        # 确保在图像范围内
+                        if global_y < orig_h and global_x < orig_w:
+                            pos = (global_y, global_x)
+                            
+                            if pos not in feature_map:
+                                feature_map[pos] = []
+                            
+                            if patch_idx < len(tile_features):
+                                feature_map[pos].append(tile_features[patch_idx])
+                        
+                        patch_idx += 1
+                
+                if tile_count % 5 == 0 or tile_count == n_tiles_h * n_tiles_w:
+                    logger.info(f"  已处理 {tile_count}/{n_tiles_h*n_tiles_w} 个块")
+        
+        # 合并重叠区域（取平均）
+        logger.info(f"🔗 合并特征（{len(feature_map)} 个位置）...")
+        
+        final_features = []
+        final_positions = []
+        
+        for pos in sorted(feature_map.keys()):
+            feats = feature_map[pos]
+            if len(feats) > 0:
+                # 重叠区域取平均
+                avg_feat = np.mean(feats, axis=0)
+                final_features.append(avg_feat)
+                final_positions.append(pos)
+        
+        logger.info(f"✅ 分块特征提取完成: {len(final_features)} 个 patch")
+        
+        final_features = np.array(final_features)
+        
+        # ✅ L2 归一化特征（保持尺度一致）
+        final_features = self._normalize_features(final_features)
+        
+        return final_features, final_positions
+    
+    def _normalize_features(self, features: np.ndarray) -> np.ndarray:
+        """L2 归一化特征向量（保持尺度一致）
+        
+        Args:
+            features: (N, D) 特征数组
+            
+        Returns:
+            归一化后的特征 (N, D)，每个向量的 L2 norm = 1
+        """
+        # 计算每个特征向量的 L2 norm
+        norms = np.linalg.norm(features, axis=1, keepdims=True)
+        
+        # 避免除零
+        norms = np.maximum(norms, 1e-8)
+        
+        # 归一化
+        normalized_features = features / norms
+        
+        return normalized_features
     
     def _extract_with_traditional(self, image: np.ndarray) -> Tuple[np.ndarray, List[Tuple[int, int]]]:
         """使用传统特征"""
@@ -420,14 +586,170 @@ class SpatialPatchCoreV2:
         
         return heatmap, info
     
-    def predict_batch(self, images: List[np.ndarray]) -> List[Tuple[np.ndarray, Dict]]:
-        """批量预测（每张图像排除自己后检测）"""
+    def predict_two_stage(
+        self, 
+        image: np.ndarray, 
+        image_index: int = 0,
+        coarse_threshold: float = 0.3,
+        dilation_kernel: int = 50
+    ) -> Tuple[np.ndarray, Dict]:
+        """两阶段检测：低分辨率初筛 + 高分辨率精检
+        
+        策略：
+        1. 第一阶段：使用下采样快速定位可疑区域（粗筛）
+        2. 第二阶段：在可疑区域内进行分块精细检测（精检）
+        3. 过滤：只保留在初筛区域内的异常
+        
+        Args:
+            image: 输入图像
+            image_index: 图像在训练集中的索引
+            coarse_threshold: 第一阶段的异常阈值（推荐 0.3）
+            dilation_kernel: 膨胀核大小（扩大可疑区域，避免漏检）
+            
+        Returns:
+            (过滤后的异常热图, 信息字典)
+        """
+        if self.spatial_features is None:
+            raise ValueError("请先调用 fit() 构建 Memory Bank")
+        
+        logger.info("🔍 两阶段检测开始...")
+        
+        # === 第一阶段：低分辨率初筛 ===
+        logger.info("  📉 第一阶段：低分辨率初筛（快速定位可疑区域）...")
+        
+        # 获取原始图像尺寸
+        h_orig, w_orig = image.shape[:2]
+        
+        # 临时关闭分块，使用下采样
+        original_use_tiling = self.use_tiling
+        self.use_tiling = False
+        
+        try:
+            # 快速检测（注意：这里生成的热图是下采样尺寸的）
+            coarse_heatmap_small, coarse_info = self.predict(image, image_index)
+            
+            logger.info(f"    初筛异常分数: 均值={coarse_info['mean_score']:.4f}, "
+                       f"最大={coarse_info['max_score']:.4f}")
+            
+            # ✅ 关键修复：先 resize 热图到原始尺寸，再进行阈值化
+            # 使用三次插值 + 高斯平滑生成平滑的原始尺寸热图
+            coarse_heatmap = cv2.resize(
+                coarse_heatmap_small,
+                (w_orig, h_orig),
+                interpolation=cv2.INTER_CUBIC
+            )
+            
+            # 额外的高斯平滑
+            kernel_size = max(31, int(min(h_orig, w_orig) * 0.02) | 1)
+            coarse_heatmap = cv2.GaussianBlur(
+                coarse_heatmap,
+                (kernel_size, kernel_size),
+                kernel_size / 4.0
+            )
+            
+            # 在原始尺寸上进行阈值化
+            coarse_binary = (coarse_heatmap > coarse_threshold).astype(np.uint8) * 255
+            
+            # 膨胀：扩大可疑区域，避免漏检
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilation_kernel, dilation_kernel))
+            coarse_mask = cv2.dilate(coarse_binary, kernel, iterations=1)
+            
+            suspicious_pixels = np.sum(coarse_mask > 0)
+            total_pixels = coarse_mask.size
+            suspicious_ratio = suspicious_pixels / total_pixels * 100
+            
+            logger.info(f"    ✅ 可疑区域占比: {suspicious_ratio:.2f}% "
+                       f"({suspicious_pixels}/{total_pixels} 像素)")
+            
+        finally:
+            # 恢复分块设置
+            self.use_tiling = original_use_tiling
+        
+        # 如果没有可疑区域，直接返回空热图
+        if suspicious_pixels == 0:
+            logger.info("  ✅ 第一阶段未发现可疑区域，跳过第二阶段")
+            return np.zeros_like(coarse_heatmap), {
+                **coarse_info,
+                "stage": "coarse_only",
+                "filtered_pixels": 0
+            }
+        
+        # === 第二阶段：高分辨率精检 ===
+        logger.info("  📈 第二阶段：高分辨率精检（精细检测可疑区域）...")
+        
+        # 确保分块已启用
+        if not self.use_tiling:
+            logger.warning("    ⚠️ 分块未启用，第二阶段将使用下采样")
+        
+        # 高分辨率检测
+        fine_heatmap, fine_info = self.predict(image, image_index)
+        
+        logger.info(f"    精检异常分数: 均值={fine_info['mean_score']:.4f}, "
+                   f"最大={fine_info['max_score']:.4f}")
+        
+        # === 第三阶段：过滤（只保留初筛区域内的异常）===
+        logger.info("  🎯 第三阶段：过滤（保留初筛区域内的异常）...")
+        
+        # ✅ 粗筛热图和 mask 已经是原始尺寸，无需 resize
+        # 应用 mask：只保留可疑区域内的异常
+        filtered_heatmap = fine_heatmap.copy()
+        filtered_heatmap[coarse_mask == 0] = 0
+        
+        # 统计过滤效果
+        filtered_pixels = np.sum(filtered_heatmap > 0)
+        original_pixels = np.sum(fine_heatmap > 0)
+        reduction_ratio = (1 - filtered_pixels / max(original_pixels, 1)) * 100
+        
+        logger.info(f"    ✅ 过滤完成: 保留 {filtered_pixels}/{original_pixels} 个异常像素 "
+                   f"(减少 {reduction_ratio:.1f}%)")
+        
+        # 构建返回信息
+        info = {
+            "num_patches": fine_info["num_patches"],
+            "mean_score": float(np.mean(fine_heatmap[filtered_heatmap > 0])) if filtered_pixels > 0 else 0.0,
+            "max_score": float(np.max(filtered_heatmap)),
+            "method": "Two-Stage (Coarse + Fine)",
+            "n_neighbors": self.n_neighbors,
+            "stage": "two_stage",
+            # 第一阶段信息
+            "coarse_mean": coarse_info["mean_score"],
+            "coarse_max": coarse_info["max_score"],
+            "suspicious_ratio": suspicious_ratio,
+            # 第二阶段信息
+            "fine_mean": fine_info["mean_score"],
+            "fine_max": fine_info["max_score"],
+            # 过滤信息
+            "filtered_pixels": int(filtered_pixels),
+            "original_pixels": int(original_pixels),
+            "reduction_ratio": reduction_ratio,
+            # 中间结果（用于可视化，原始尺寸）
+            "coarse_heatmap": coarse_heatmap,  # ✅ 已经是原始尺寸
+            "coarse_mask": coarse_mask,        # ✅ 已经是原始尺寸
+            "fine_heatmap": fine_heatmap       # ✅ 原始尺寸
+        }
+        
+        logger.info("✅ 两阶段检测完成")
+        
+        return filtered_heatmap, info
+    
+    def predict_batch(self, images: List[np.ndarray], use_two_stage: bool = False) -> List[Tuple[np.ndarray, Dict]]:
+        """批量预测（每张图像排除自己后检测）
+        
+        Args:
+            images: 图像列表
+            use_two_stage: 是否使用两阶段检测
+        """
         results = []
         
-        logger.info("📊 使用位置对齐 PatchCore 检测异常...")
+        method_name = "两阶段检测" if use_two_stage else "位置对齐 PatchCore"
+        logger.info(f"📊 使用 {method_name} 检测异常...")
         
         for i, img in enumerate(images):
-            heatmap, info = self.predict(img, image_index=i)
+            if use_two_stage:
+                heatmap, info = self.predict_two_stage(img, image_index=i)
+            else:
+                heatmap, info = self.predict(img, image_index=i)
+            
             results.append((heatmap, info))
             
             if (i + 1) % 5 == 0:
